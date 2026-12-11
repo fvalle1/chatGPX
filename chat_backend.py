@@ -31,6 +31,8 @@ from mcp.types import Tool as MCPTool
 from openai import AsyncOpenAI
 from pydantic import BaseModel
 
+from llm import complete
+
 load_dotenv()
 
 # Same client construction as client.py: AsyncOpenAI() reads OPENAI_API_KEY /
@@ -58,14 +60,59 @@ SYSTEM_PROMPT = (
 MAX_TOOL_ROUNDS = 8
 
 
+def _int_env(name: str) -> int | None:
+    value = os.environ.get(name, "").strip()
+    return int(value) if value else None
+
+
+# Optional limits for small-context models (e.g. Apple Foundation Models,
+# 8192-token window). Both unset = no limit, same behaviour as before.
+#   OPENAI_MAX_TOKENS     cap on the reply length (passed as max_tokens).
+#   CHAT_MAX_TOOL_CHARS   truncate each tool result to this many characters,
+#                         so raw GPX / long activity lists don't blow the context.
+MAX_TOKENS = _int_env("OPENAI_MAX_TOKENS")
+MAX_TOOL_CHARS = _int_env("CHAT_MAX_TOOL_CHARS")
+
+
+def _truncate(text: str) -> str:
+    if MAX_TOOL_CHARS is None or len(text) <= MAX_TOOL_CHARS:
+        return text
+    return (
+        text[:MAX_TOOL_CHARS]
+        + f"\n...[truncated: showing {MAX_TOOL_CHARS} of {len(text)} characters]"
+    )
+
+
+def _strip_titles(schema):
+    """Recursively drop the cosmetic "title" keys pydantic adds to JSON
+    schemas. Strict servers (e.g. the Apple Foundation Models endpoint) reject
+    property-level titles with a 400. Keys *inside* "properties" are parameter
+    names, so a parameter literally called "title" is kept."""
+    if isinstance(schema, list):
+        return [_strip_titles(s) for s in schema]
+    if not isinstance(schema, dict):
+        return schema
+    out = {}
+    for key, value in schema.items():
+        if key == "title" and isinstance(value, str):
+            continue
+        if key == "properties" and isinstance(value, dict):
+            out[key] = {name: _strip_titles(sub) for name, sub in value.items()}
+        else:
+            out[key] = _strip_titles(value)
+    return out
+
+
 def _mcp_tool_to_openai(tool: MCPTool) -> dict:
     """Convert an mcp.types.Tool into an OpenAI/OpenRouter tool-call schema."""
     return {
         "type": "function",
         "function": {
             "name": tool.name,
-            "description": tool.description or "",
-            "parameters": tool.input_schema or {"type": "object", "properties": {}},
+            "description": (tool.description or "").strip(),
+            "parameters": _strip_titles(
+                tool.input_schema or {"type": "object", "properties": {}}
+            ),
         },
     }
 
@@ -114,12 +161,13 @@ class MCPChatSession:
         ]
 
         for _ in range(MAX_TOOL_ROUNDS):
-            response = await openai_client.chat.completions.create(
+            msg = await complete(
+                openai_client,
                 model=CHAT_MODEL,
                 messages=messages,
-                tools=self._tools or None,
+                tools=self._tools,
+                **({"max_tokens": MAX_TOKENS} if MAX_TOKENS else {}),
             )
-            msg = response.choices[0].message
 
             if not msg.tool_calls:
                 return msg.content or ""
@@ -127,14 +175,14 @@ class MCPChatSession:
             messages.append(
                 {
                     "role": "assistant",
-                    "content": msg.content,
+                    "content": msg.content or None,
                     "tool_calls": [
                         {
                             "id": tc.id,
                             "type": "function",
                             "function": {
-                                "name": tc.function.name,
-                                "arguments": tc.function.arguments,
+                                "name": tc.name,
+                                "arguments": tc.arguments,
                             },
                         }
                         for tc in msg.tool_calls
@@ -144,15 +192,15 @@ class MCPChatSession:
 
             for tc in msg.tool_calls:
                 try:
-                    arguments = json.loads(tc.function.arguments or "{}")
+                    arguments = json.loads(tc.arguments or "{}")
                 except json.JSONDecodeError:
                     arguments = {}
-                tool_result = await self._call_tool(tc.function.name, arguments)
+                tool_result = await self._call_tool(tc.name, arguments)
                 messages.append(
                     {
                         "role": "tool",
                         "tool_call_id": tc.id,
-                        "content": tool_result,
+                        "content": _truncate(tool_result),
                     }
                 )
 

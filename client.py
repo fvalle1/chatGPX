@@ -17,6 +17,8 @@ from mcp.types import (
 )
 from openai import AsyncOpenAI
 
+from llm import complete
+
 load_dotenv()
 openai_client = AsyncOpenAI()  # reads OPENAI_API_KEY / OPENAI_BASE_URL from env
 model = os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
@@ -37,12 +39,13 @@ async def chat(
     for msg in input_messages:
         if msg.content.type == "text":
             messages.append({"role": msg.role, "content": msg.content.text})
-    response = await openai_client.chat.completions.create(
+    response = await complete(
+        openai_client,
         model=model,
         messages=messages,
         max_tokens=max_tokens,
     )
-    return response.choices[0].message.content
+    return response.content
 
 
 async def logging_callback(params: LoggingMessageNotificationParams):
